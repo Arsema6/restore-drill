@@ -2,43 +2,49 @@
 
 ## Problem
 A backup you never restore is a hope, not a backup. This drill restores a SQL
-dump and compares row counts against the last passing run, so a silent row loss
-or a torn file fails loudly instead of being found months later.
+dump on a throwaway Sprite and compares row counts with the last passing run.
 
 ## Shape
-    drill-clean (trusted)                  drill-dirty (untrusted)
-    +----------------------+  dump bytes    +------------------------+
-    | drill.py             | -------------> | verify.py              |
-    |  history.json        |                |  sqlite3 :memory:      |
-    |  certificate.json    | <------------- |  ATTACH/DETACH denied  |
-    +----------------------+  one result    +------------------------+
-                             line
+    drill-clean (trusted)                       drill-dirty (untrusted)
+    +---------------------------+               +---------------------+
+    | drill.py                  |  POST /verify | serve.py  :8080     |
+    |  BOX_GATEWAY + folder id  | ----------->  |  needs DRILL_KEY    |
+    |  history.json             | <-----------  |  verify.py, tempdir |
+    |  certificate.json         |  one result   |  sqlite3 :memory:   |
+    +---------------------------+  line         +---------------------+
+        |  ^  get dump, upload certificate           ^  ATTACH denied
+        v  |
+      Box (connector)
 
-- `make_demo.py` writes three dumps of table `orders`: `good.sql` (500 rows),
-  `shrunk.sql` (180 rows), `truncated.sql` (good.sql cut mid-statement).
-- `verify.py <dump>` rejects anything over 10 MB or not ending in `COMMIT;`,
-  loads the rest into an in-memory database, and prints exactly one line:
-  `DRILL_RESULT {"ok":true,"tables":{"orders":500}}`.
-- `drill.py <dump>` parses that one line, compares counts with `history.json`
-  (more than 10% drop or a missing table fails), writes `certificate.json`,
-  and updates `history.json` only on PASS.
+## Flow
+1. `drill.py <box file id>` downloads the dump from
+   `{BOX_GATEWAY}/2.0/files/{id}/content` (10 MB cap) into a temp file.
+2. `drill.py <file.sql>` skips step 1 and drills a local file.
+3. The dump goes to `{DRILL_URL}/verify` with `X-Drill-Key: {DRILL_KEY}`, or,
+   with no `DRILL_URL`, straight to `verify.py` locally.
+4. `verify.py` rejects anything over 10 MB or not ending in `COMMIT;`, loads it
+   into an in-memory SQLite database with `ATTACH`/`DETACH` denied, and prints
+   one line: `DRILL_RESULT {"ok":true,"tables":{"orders":500}}`.
+5. Row counts are compared with `history.json`: a missing table or more than a
+   10% drop fails. `certificate.json` is written, and on PASS the history is
+   updated. In Box mode the certificate is uploaded to `BOX_FOLDER_ID`.
 
 ## Setup
-Python 3 stdlib only, no install step. Run from the project folder.
+Python 3 stdlib only, nothing to install. Run from the project folder.
+On drill-dirty: `DRILL_KEY=<key> python3 serve.py`. On drill-clean:
+`DRILL_URL`, `DRILL_KEY`; for Box mode `BOX_GATEWAY`, `BOX_FOLDER_ID`.
 
 ## Run
-    python make_demo.py        # writes the three demo dumps
-    python drill.py good.sql   # PASS
-    python drill.py shrunk.sql # FAIL once history.json holds 500
-    python drill.py truncated.sql # FAIL, restore failed
-    python test_drill.py       # 4 tests, temp dir per test
+    python make_demo.py                  # good.sql, shrunk.sql, truncated.sql
+    python drill.py good.sql             # PASS
+    python drill.py shrunk.sql           # FAIL once history.json holds 500
+    python drill.py truncated.sql        # FAIL, restore failed
+    python drill.py 98765                # Box mode, needs BOX_GATEWAY/folder
+    python test_drill.py                 # 4 tests, local mode only
 
 ## Limits
-- Row counts are not contents: a dump with the right number of wrong rows passes.
-  Nothing here checksums the data.
-- drill-dirty can lie. Its output is treated as untrusted: exactly one result
-  line, table names matching `[A-Za-z0-9_]{1,64}`, non-negative int counts,
-  anything else is FAIL.
-- Local mode runs `verify.py` on the same machine, so it is for trusted files.
-- The GATEWAY/CHECKPOINT branch exists but is not verified: the remote API calls
-  are still the old placeholder sequence and have never been run.
+- drill-dirty holds DRILL_KEY and could lie; nothing checks its answer, so the
+  counts are only as honest as that machine. It also keeps no state between
+  runs, so a lost restore there is never noticed.
+- Row counts are not contents: right number of wrong rows still passes.
+- Box access is account-wide, not limited to one file or folder.
