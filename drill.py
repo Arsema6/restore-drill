@@ -1,23 +1,20 @@
 """Runs on drill-clean. Usage: python3 drill.py backup.sql
 
-With GATEWAY and CHECKPOINT set, the dump is verified on drill-dirty; without
-them verify.py runs locally, which is only safe for trusted files.
+With DRILL_URL set, the dump is posted to DRILL_URL/verify on the drill-dirty
+host, authorised by DRILL_KEY. Without DRILL_URL, verify.py runs locally, which
+is only safe for trusted files.
 """
-import datetime, hashlib, json, os, re, subprocess, sys, tempfile, time
+import datetime, hashlib, json, os, re, subprocess, sys, tempfile
 import urllib.error, urllib.parse, urllib.request
 
-GATEWAY = os.environ.get("GATEWAY", "").rstrip("/")
-CHECKPOINT = os.environ.get("CHECKPOINT", "")
-BASE = GATEWAY + "/v1/sprites/drill-dirty" if GATEWAY else ""
-DIRTY_FILE = "/home/sprite/backup.sql"
+DRILL_URL = os.environ.get("DRILL_URL", "").rstrip("/")
+DRILL_KEY = os.environ.get("DRILL_KEY", "")
 HISTORY = "history.json"
 MAX_DROP = 0.10
 RESULT_PREFIX = "DRILL_RESULT "
+DUMP_CAP = 10 * 1024 * 1024
 READ_CAP = 1_000_000
 TIMEOUT = 60
-RESTORE_TIMEOUT = 300
-UPLOAD_TRIES = 5
-UPLOAD_WAIT = 3
 
 
 class StepError(Exception):
@@ -30,90 +27,38 @@ class StepError(Exception):
         self.body = body if isinstance(body, bytes) else str(body).encode()
 
 
-def http(method, url, data=b"", timeout=TIMEOUT):
-    """Send one request; return (status, first READ_CAP bytes of the body)."""
+def post_dump(data):
+    """Send the dump to the verifier service; return (status, reply bytes)."""
     req = urllib.request.Request(
-        url, data=data, method=method,
-        headers={"Content-Type": "application/octet-stream"})
+        DRILL_URL + "/verify", data=data, method="POST",
+        headers={"Content-Type": "application/octet-stream",
+                 "X-Drill-Key": DRILL_KEY})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             return resp.status, resp.read(READ_CAP)
     except urllib.error.HTTPError as e:
         return e.code, e.read(READ_CAP)
-    except Exception as e:  # no response at all
+    except Exception as e:  # no reply at all
         return None, repr(e).encode("utf-8", "replace")
-
-
-def restore_checkpoint():
-    """Step 1: restore the checkpoint; the reply is NDJSON of status events."""
-    url = BASE + "/checkpoints/" + urllib.parse.quote(CHECKPOINT, safe="") + "/restore"
-    req = urllib.request.Request(url, data=b"", method="POST",
-                                 headers={"Content-Type": "application/octet-stream"})
-    try:
-        resp = urllib.request.urlopen(req, timeout=RESTORE_TIMEOUT)
-    except urllib.error.HTTPError as e:
-        raise StepError("restore", e.code, e.read(READ_CAP))
-    except Exception as e:
-        raise StepError("restore", None, repr(e))
-    with resp:
-        seen = 0
-        while seen < READ_CAP:
-            raw = resp.readline(READ_CAP - seen)
-            if not raw:
-                break
-            seen += len(raw)
-            text = raw.decode("utf-8", "replace").strip()
-            if not text:
-                continue
-            try:
-                event = json.loads(text)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            kind = event.get("type")
-            if kind == "error":
-                raise StepError("restore", resp.status, raw)
-            if kind == "complete":
-                return
-    raise StepError("restore", getattr(resp, "status", None), b"no complete event")
-
-
-def upload_dump(data):
-    """Step 2: PUT the dump; the restore restarts the Sprite, so retry."""
-    url = BASE + "/fs/write?path=" + urllib.parse.quote(DIRTY_FILE, safe="/") + "&mkdir=true"
-    status, body = None, b""
-    for attempt in range(UPLOAD_TRIES):
-        status, body = http("PUT", url, data)
-        if status is not None and 200 <= status < 300:
-            return
-        if attempt + 1 < UPLOAD_TRIES:
-            time.sleep(UPLOAD_WAIT)
-    raise StepError("upload", status, body)
-
-
-def exec_verify():
-    """Step 3: run verify.py on drill-dirty and return the raw reply bytes."""
-    url = (BASE + "/exec?cmd=python3&cmd=/home/sprite/verify.py&cmd="
-           + urllib.parse.quote(DIRTY_FILE, safe="/"))
-    status, body = http("POST", url)
-    if status is None or not 200 <= status < 300:
-        raise StepError("exec", status, body)
-    return body
 
 
 def run_dirty(data):
     """Verify the dump somewhere else; return the verifier's stdout bytes."""
-    if not (GATEWAY and CHECKPOINT):
+    if not DRILL_URL:
         with tempfile.TemporaryDirectory() as tmp:
             dump = os.path.join(tmp, "dump.sql")
             with open(dump, "wb") as f:
                 f.write(data)
             return subprocess.run([sys.executable, "verify.py", dump],
                                   capture_output=True, timeout=60).stdout
-    restore_checkpoint()
-    upload_dump(data)
-    return exec_verify()
+    if not DRILL_KEY:
+        raise StepError("verify", None, b"DRILL_KEY is not set")
+    if len(data) > DUMP_CAP:
+        raise StepError("verify", None, b"dump larger than 10 MB")
+    status, body = post_dump(data)
+    if status is None or not 200 <= status < 300:
+        raise StepError("verify", status, body)
+    return body
 
 
 def validate(result):
